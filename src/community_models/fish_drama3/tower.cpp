@@ -1,9 +1,11 @@
 #include "engine/community_models/fish_drama3/tower.h"
+#include "mapped_table.h"
 #include "prefill_snapshot.h"
 
 #include "engine/framework/core/backend.h"
 #include "engine/framework/core/prepared_graph.h"
 #include "engine/framework/core/backend_weight_store.h"
+#include "engine/framework/debug/trace.h"
 
 #include <ggml-alloc.h>
 #include <ggml.h>
@@ -110,8 +112,15 @@ public:
             static_cast<int64_t>(c.head_dim * c.rotary_fraction) % 2) {
             throw std::runtime_error("invalid Drama 3 tower configuration");
         }
-        code_embeddings_ = source->require_f32("audio_decoder.codebook_embeddings.weight",
-                                               {10 * c.codebook_size, c.hidden_size});
+        mapped_code_embeddings_ = MappedTable::try_open(
+            *source, "audio_decoder.codebook_embeddings.weight", 10 * c.codebook_size, c.hidden_size);
+        if (mapped_code_embeddings_) {
+            debug::timing_log_scalar("drama3.tower.mapped_code_embeddings_mb",
+                static_cast<double>(mapped_code_embeddings_->bytes()) / (1024.0 * 1024.0));
+        } else {
+            code_embeddings_ = source->require_f32("audio_decoder.codebook_embeddings.weight",
+                                                   {10 * c.codebook_size, c.hidden_size});
+        }
         store_ = std::make_unique<core::BackendWeightStore>(execution.backend(), execution.backend_type(),
                                                           "drama3.tower", 4 * 1024 * 1024);
         const auto load = [&](const std::string & name, std::initializer_list<int64_t> shape, bool fold_gemma_scale = false) {
@@ -463,8 +472,13 @@ private:
         for (int64_t book = begin; book < end; ++book) {
             const int32_t code = frame[book + 1];
             if (code < 0 || code >= config_.codebook_size) throw std::runtime_error("invalid Drama 3 frame code");
-            const auto * embedding = code_embeddings_.data() + (book * config_.codebook_size + code) * config_.hidden_size;
-            for (int64_t column = 0; column < config_.hidden_size; ++column) output[column] += embedding[column];
+            const int64_t row = book * config_.codebook_size + code;
+            if (mapped_code_embeddings_) {
+                mapped_code_embeddings_->add_row(row, output);
+            } else {
+                const auto * embedding = code_embeddings_.data() + row * config_.hidden_size;
+                for (int64_t column = 0; column < config_.hidden_size; ++column) output[column] += embedding[column];
+            }
         }
     }
 
@@ -567,6 +581,7 @@ private:
 
     core::ExecutionContext & execution_;
     int64_t capacity_;
+    std::optional<MappedTable> mapped_code_embeddings_;
     std::vector<float> code_embeddings_;
     std::unique_ptr<core::BackendWeightStore> store_;
     std::vector<LayerWeights> layers_;

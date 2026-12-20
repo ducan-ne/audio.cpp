@@ -212,16 +212,21 @@ struct QuantizerUnitWeights {
     core::TensorValue normalized_codebook;
 };
 
-struct FishCodecWeights {
+struct FishCodecEncoderWeights {
     bool encoder_bf16_compute = false;
     std::shared_ptr<core::BackendWeightStore> store;
     modules::Conv1dWeights encoder_first;
     std::vector<EncoderBlockWeights> encoder_blocks;
     modules::Snake1dWeights encoder_final_snake;
     modules::Conv1dWeights encoder_final;
-
     std::vector<std::pair<modules::Conv1dWeights, ConvNeXtBlockWeights>> downsample;
     CodecTransformerWeights pre_module;
+};
+
+struct FishCodecWeights {
+    bool encoder_bf16_compute = false;
+    std::shared_ptr<core::BackendWeightStore> store;
+
     QuantizerUnitWeights semantic_quantizer;
     std::vector<QuantizerUnitWeights> residual_quantizers;
     CodecTransformerWeights post_module;
@@ -755,7 +760,7 @@ core::TensorValue build_encoder(
     core::ModuleBuildContext & ctx,
     core::ConstantTensorCache & constants,
     const core::TensorValue & input,
-    const FishCodecWeights & weights) {
+    const FishCodecEncoderWeights & weights) {
     const bool bf16_input = weights.encoder_bf16_compute &&
         (weights.encoder_first.weight.type == GGML_TYPE_BF16 || weights.encoder_first.weight.type == GGML_TYPE_F16);
     auto encoder_input = bf16_input
@@ -782,7 +787,7 @@ core::TensorValue build_encoder(
 constexpr int64_t kEncoderConvHop = 512;            // product of encoder strides {2, 4, 8, 8}
 constexpr int64_t kEncodeContextSamples = 16384;    // >= conv receptive field (~6.4k samples)
 
-bool encoder_is_chunkable(const FishCodecWeights & weights) {
+bool encoder_is_chunkable(const FishCodecEncoderWeights & weights) {
     for (size_t index = 0; index + 1 < weights.encoder_blocks.size(); ++index) {
         if (weights.encoder_blocks[index].transformer.has_value()) {
             return false;
@@ -794,7 +799,7 @@ bool encoder_is_chunkable(const FishCodecWeights & weights) {
 core::TensorValue build_encoder_convs(
     core::ModuleBuildContext & ctx,
     const core::TensorValue & input,
-    const FishCodecWeights & weights,
+    const FishCodecEncoderWeights & weights,
     bool bf16_input) {
     auto encoder_input = bf16_input
         ? core::wrap_tensor(ggml_round_bf16(ctx.ggml, input.tensor), input.shape, GGML_TYPE_F32)
@@ -814,7 +819,7 @@ core::TensorValue build_encoder_tail(
     core::ModuleBuildContext & ctx,
     core::ConstantTensorCache & constants,
     const core::TensorValue & features,
-    const FishCodecWeights & weights,
+    const FishCodecEncoderWeights & weights,
     bool bf16_input) {
     auto x = features;
     const auto & last = weights.encoder_blocks.back();
@@ -923,18 +928,19 @@ core::TensorValue build_encode_quantizer(
     core::ModuleBuildContext & ctx,
     core::ConstantTensorCache & constants,
     const core::TensorValue & encoder_latent,
+    const FishCodecEncoderWeights & encoder,
     const FishCodecWeights & weights,
     std::vector<ggml_tensor *> & code_outputs,
     core::TensorValue * z_q_out) {
     auto x = encoder_latent;
-    const bool bf16 = weights.encoder_bf16_compute &&
-        (weights.pre_module.layers.front().attention.q_weight.type == GGML_TYPE_BF16 ||
-         weights.pre_module.layers.front().attention.q_weight.type == GGML_TYPE_F16);
-    for (const auto & stage : weights.downsample) {
+    const bool bf16 = encoder.encoder_bf16_compute &&
+        (encoder.pre_module.layers.front().attention.q_weight.type == GGML_TYPE_BF16 ||
+         encoder.pre_module.layers.front().attention.q_weight.type == GGML_TYPE_F16);
+    for (const auto & stage : encoder.downsample) {
         x = causal_conv1d(ctx, x, stage.first, kCodecDim, kCodecDim, 2, 2, 1, true, nullptr, bf16);
         x = build_convnext(ctx, x, stage.second, kCodecDim, nullptr, bf16);
     }
-    x = build_window_transformer(ctx, constants, x, weights.pre_module, 128, nullptr, bf16);
+    x = build_window_transformer(ctx, constants, x, encoder.pre_module, 128, nullptr, bf16);
     if (ctx.backend_type == core::BackendType::Cpu) {
         x = core::ensure_backend_addressable_layout(ctx, x);
     }
@@ -1135,28 +1141,21 @@ QuantizerUnitWeights load_quantizer_unit(
     return out;
 }
 
-std::shared_ptr<FishCodecWeights> load_weights(
+std::shared_ptr<FishCodecEncoderWeights> load_encoder_weights(
     const assets::TensorSource & source,
-    const FishDacCodecConfig & config,
     const FishDacCodecWeightBinding & binding_config,
     ggml_backend_t backend,
     core::BackendType backend_type,
     size_t weight_context_bytes,
     assets::TensorStorageType matmul_storage_type,
     assets::TensorStorageType conv_storage_type,
-    bool encoder_bf16_compute,
-    bool decoder_prepack_weights,
-    bool fused_snake) {
-    auto weights = std::make_shared<FishCodecWeights>();
-    const bool prepack = decoder_prepack_weights &&
-        (core::uses_ggml_cuda_or_hip_backend(backend_type) ||
-         backend_type == core::BackendType::Vulkan || backend_type == core::BackendType::Metal);
+    bool encoder_bf16_compute) {
+    auto weights = std::make_shared<FishCodecEncoderWeights>();
     weights->encoder_bf16_compute = encoder_bf16_compute && backend_type == core::BackendType::Cuda;
-    weights->store = std::make_shared<core::BackendWeightStore>(backend, backend_type, "Fish DAC codec", weight_context_bytes);
+    weights->store = std::make_shared<core::BackendWeightStore>(backend, backend_type, "Fish DAC codec encoder", weight_context_bytes);
     auto & store = *weights->store;
     const auto & encoder = binding_config.encoder_prefix;
     const auto & quantizer = binding_config.quantizer_prefix;
-    const auto & decoder = binding_config.decoder_prefix;
 
     weights->encoder_first = binding::conv1d_from_named_source(
         store,
@@ -1213,6 +1212,32 @@ std::shared_ptr<FishCodecWeights> load_weights(
         });
     }
     weights->pre_module = load_transformer(store, source, quantizer + ".pre_module", encoder_matmul_storage, kCodecTransformerLayers);
+    store.upload();
+    return weights;
+}
+
+std::shared_ptr<FishCodecWeights> load_decoder_weights(
+    const assets::TensorSource & source,
+    const FishDacCodecConfig & config,
+    const FishDacCodecWeightBinding & binding_config,
+    ggml_backend_t backend,
+    core::BackendType backend_type,
+    size_t weight_context_bytes,
+    assets::TensorStorageType matmul_storage_type,
+    assets::TensorStorageType conv_storage_type,
+    bool encoder_bf16_compute,
+    bool decoder_prepack_weights,
+    bool fused_snake) {
+    auto weights = std::make_shared<FishCodecWeights>();
+    const bool prepack = decoder_prepack_weights &&
+        (core::uses_ggml_cuda_or_hip_backend(backend_type) ||
+         backend_type == core::BackendType::Vulkan || backend_type == core::BackendType::Metal);
+    weights->encoder_bf16_compute = encoder_bf16_compute && backend_type == core::BackendType::Cuda;
+    weights->store = std::make_shared<core::BackendWeightStore>(backend, backend_type, "Fish DAC codec", weight_context_bytes);
+    auto & store = *weights->store;
+    const auto & quantizer = binding_config.quantizer_prefix;
+    const auto & decoder = binding_config.decoder_prefix;
+
     weights->semantic_quantizer = load_quantizer_unit(
         store,
         source,
@@ -1514,6 +1539,7 @@ void set_encoder_matmul_precision(
 struct EncodeGraph {
     EncodeGraph(
         FishDacCodecConfig config,
+        std::shared_ptr<const FishCodecEncoderWeights> encoder,
         std::shared_ptr<const FishCodecWeights> weights,
         core::ExecutionContext & execution_context,
         size_t graph_arena_bytes,
@@ -1522,6 +1548,7 @@ struct EncodeGraph {
         bool want_latents,
         bool encoder_f32_accumulation)
         : config_(std::move(config)),
+          encoder_(std::move(encoder)),
           weights_(std::move(weights)),
           backend_(execution_context.backend()),
           backend_type_(execution_context.backend_type()),
@@ -1539,12 +1566,13 @@ struct EncodeGraph {
         constants_.begin_graph();
         input_ = core::make_tensor(ctx, GGML_TYPE_F32, core::TensorShape::from_dims({1, 1, sample_capacity_}));
         ggml_set_input(input_.tensor);
-        auto encoded = build_encoder(ctx, constants_, input_, *weights_);
+        auto encoded = build_encoder(ctx, constants_, input_, *encoder_);
         core::TensorValue z_q;
         build_encode_quantizer(
             ctx,
             constants_,
             encoded,
+            *encoder_,
             *weights_,
             code_outputs_,
             wants_latents_ ? &z_q : nullptr);
@@ -1633,6 +1661,7 @@ struct EncodeGraph {
 
 private:
     FishDacCodecConfig config_;
+    std::shared_ptr<const FishCodecEncoderWeights> encoder_;
     std::shared_ptr<const FishCodecWeights> weights_;
     ggml_backend_t backend_ = nullptr;
     ggml_tensor * z_q_output_ = nullptr;
@@ -1652,7 +1681,7 @@ private:
 // One cached waveform window -> convolution features.
 struct EncodeConvGraph {
     EncodeConvGraph(
-        std::shared_ptr<const FishCodecWeights> weights,
+        std::shared_ptr<const FishCodecEncoderWeights> weights,
         core::ExecutionContext & execution_context,
         size_t graph_arena_bytes,
         int64_t window_samples,
@@ -1711,7 +1740,7 @@ struct EncodeConvGraph {
     }
 
 private:
-    std::shared_ptr<const FishCodecWeights> weights_;
+    std::shared_ptr<const FishCodecEncoderWeights> weights_;
     ggml_backend_t backend_ = nullptr;
     core::BackendType backend_type_ = core::BackendType::Cpu;
     int threads_ = 1;
@@ -1729,6 +1758,7 @@ private:
 // Complete convolution features -> reference codes.
 struct EncodeTailGraph {
     EncodeTailGraph(
+        std::shared_ptr<const FishCodecEncoderWeights> encoder,
         std::shared_ptr<const FishCodecWeights> weights,
         core::ExecutionContext & execution_context,
         size_t graph_arena_bytes,
@@ -1736,7 +1766,8 @@ struct EncodeTailGraph {
         int64_t feature_frames,
         bool bf16_input,
         bool encoder_f32_accumulation)
-        : weights_(std::move(weights)),
+        : encoder_(std::move(encoder)),
+          weights_(std::move(weights)),
           backend_(execution_context.backend()),
           backend_type_(execution_context.backend_type()),
           threads_(std::max(1, execution_context.config().threads)),
@@ -1752,8 +1783,8 @@ struct EncodeTailGraph {
         constants_.begin_graph();
         input_ = core::make_tensor(ctx, GGML_TYPE_F32, core::TensorShape::from_dims({1, channels, feature_frames_}));
         ggml_set_input(input_.tensor);
-        auto encoded = build_encoder_tail(ctx, constants_, input_, *weights_, bf16_input_);
-        build_encode_quantizer(ctx, constants_, encoded, *weights_, code_outputs_, nullptr);
+        auto encoded = build_encoder_tail(ctx, constants_, input_, *encoder_, bf16_input_);
+        build_encode_quantizer(ctx, constants_, encoded, *encoder_, *weights_, code_outputs_, nullptr);
         graph_ = ggml_new_graph_custom(ctx_.get(), 1048576, false);
         for (ggml_tensor * code_output : code_outputs_) {
             ggml_build_forward_expand(graph_, code_output);
@@ -1800,6 +1831,7 @@ struct EncodeTailGraph {
     }
 
 private:
+    std::shared_ptr<const FishCodecEncoderWeights> encoder_;
     std::shared_ptr<const FishCodecWeights> weights_;
     ggml_backend_t backend_ = nullptr;
     core::BackendType backend_type_ = core::BackendType::Cpu;
@@ -1819,6 +1851,10 @@ private:
 struct FishDacCodecComponent::Impl {
     FishDacCodecConfig config;
     std::shared_ptr<const FishCodecWeights> weights;
+    std::shared_ptr<const FishCodecEncoderWeights> eager_encoder;
+    std::shared_ptr<const assets::TensorSource> source;
+    FishDacCodecWeightBinding binding;
+    FishDacCodecRuntimeOptions options;
 };
 
 class FishDacCodecRuntime::Impl {
@@ -1835,7 +1871,8 @@ public:
           threads_(std::max(1, threads)),
           graph_arena_bytes_(graph_arena_bytes),
           encoder_f32_accumulation_(encoder_f32_accumulation),
-          encoder_chunk_samples_(encoder_chunk_samples) {
+          encoder_chunk_samples_(encoder_chunk_samples),
+          encoder_weights_(component_ && component_->impl_ ? component_->impl_->eager_encoder : nullptr) {
         if (component_ == nullptr || component_->impl_ == nullptr || component_->impl_->weights == nullptr) {
             throw std::runtime_error("Fish DAC codec runtime requires a loaded codec component");
         }
@@ -1844,13 +1881,34 @@ public:
         }
         if (encoder_chunk_samples_ > 0 &&
             (component_->impl_->config.frame_length % kEncoderConvHop != 0 ||
-             !encoder_is_chunkable(*component_->impl_->weights))) {
+             (encoder_weights_ != nullptr && !encoder_is_chunkable(*encoder_weights_)))) {
             throw std::invalid_argument("Fish DAC codec chunked encoding requires hop-aligned frames and a convolution stack with no intermediate transformers");
         }
     }
 
+    const std::shared_ptr<const FishCodecEncoderWeights> & ensure_encoder_weights() {
+        if (!encoder_weights_) {
+            const auto & impl = *component_->impl_;
+            encoder_weights_ = load_encoder_weights(
+                *impl.source,
+                impl.binding,
+                execution_.backend(),
+                execution_.backend_type(),
+                impl.options.weight_context_bytes,
+                impl.options.matmul_weight_storage_type,
+                impl.options.conv_weight_storage_type,
+                impl.options.encoder_bf16_compute);
+            impl.source->release_storage();
+            if (encoder_chunk_samples_ > 0 && !encoder_is_chunkable(*encoder_weights_)) {
+                throw std::invalid_argument("Fish DAC codec chunked encoding requires hop-aligned frames and a convolution stack with no intermediate transformers");
+            }
+        }
+        return encoder_weights_;
+    }
+
     FishDacCodes encode_codes(const runtime::AudioBuffer & audio) {
         const auto & config = component_->impl_->config;
+        const auto & encoder = ensure_encoder_weights();
         auto mono = prepare_codec_mono(audio, config.sample_rate);
         const int64_t samples = ceil_div(static_cast<int64_t>(mono.size()), config.frame_length) * config.frame_length;
         const int64_t frames = ceil_div(static_cast<int64_t>(mono.size()), config.frame_length);
@@ -1862,6 +1920,7 @@ public:
             encode_graph_.reset();
             encode_graph_ = std::make_unique<EncodeGraph>(
                 config,
+                encoder,
                 component_->impl_->weights,
                 execution_,
                 graph_arena_bytes_,
@@ -1875,15 +1934,16 @@ public:
 
     // Keep the first window's boundary padding; subsequent windows discard left context.
     FishDacCodes encode_codes_chunked(std::vector<float> mono, int64_t samples, int64_t frames, int64_t chunk) {
+        const auto & encoder = ensure_encoder_weights();
         const auto & weights = component_->impl_->weights;
         const int64_t window = kEncodeContextSamples + chunk;
         mono.resize(static_cast<size_t>(samples), 0.0F);
-        const bool bf16 = weights->encoder_bf16_compute &&
-            (weights->encoder_first.weight.type == GGML_TYPE_BF16 || weights->encoder_first.weight.type == GGML_TYPE_F16);
+        const bool bf16 = encoder->encoder_bf16_compute &&
+            (encoder->encoder_first.weight.type == GGML_TYPE_BF16 || encoder->encoder_first.weight.type == GGML_TYPE_F16);
         if (encode_conv_graph_ == nullptr || !encode_conv_graph_->matches(window, execution_.backend(), threads_)) {
             encode_conv_graph_.reset();
             encode_conv_graph_ = std::make_unique<EncodeConvGraph>(
-                weights, execution_, graph_arena_bytes_, window, bf16, encoder_f32_accumulation_);
+                encoder, execution_, graph_arena_bytes_, window, bf16, encoder_f32_accumulation_);
         }
         const int64_t channels = encode_conv_graph_->channels();
         const int64_t window_frames = encode_conv_graph_->frames();
@@ -1918,13 +1978,14 @@ public:
         if (encode_tail_graph_ == nullptr || !encode_tail_graph_->matches(total_frames, execution_.backend(), threads_)) {
             encode_tail_graph_.reset();
             encode_tail_graph_ = std::make_unique<EncodeTailGraph>(
-                weights, execution_, graph_arena_bytes_, channels, total_frames, bf16, encoder_f32_accumulation_);
+                encoder, weights, execution_, graph_arena_bytes_, channels, total_frames, bf16, encoder_f32_accumulation_);
         }
         return encode_tail_graph_->run(features, frames);
     }
 
     FishDacLatents encode_latents(const runtime::AudioBuffer & audio) {
         const auto & config = component_->impl_->config;
+        const auto & encoder = ensure_encoder_weights();
         auto mono = prepare_codec_mono(audio, config.sample_rate);
         const int64_t samples = ceil_div(static_cast<int64_t>(mono.size()), config.frame_length) * config.frame_length;
         const int64_t frames = ceil_div(static_cast<int64_t>(mono.size()), config.frame_length);
@@ -1932,6 +1993,7 @@ public:
             encode_graph_.reset();
             encode_graph_ = std::make_unique<EncodeGraph>(
                 config,
+                encoder,
                 component_->impl_->weights,
                 execution_,
                 graph_arena_bytes_,
@@ -2078,12 +2140,18 @@ public:
         encode_graph_.reset();
         encode_conv_graph_.reset();
         encode_tail_graph_.reset();
+        if (component_->impl_->options.lazy_encoder) {
+            encoder_weights_.reset();
+        }
     }
 
     void release_runtime_graphs() {
         encode_graph_.reset();
         encode_conv_graph_.reset();
         encode_tail_graph_.reset();
+        if (component_->impl_->options.lazy_encoder) {
+            encoder_weights_.reset();
+        }
         decode_graph_.reset();
         latent_decode_graph_.reset();
         stream_decode_last_ = nullptr;
@@ -2098,6 +2166,7 @@ private:
     size_t graph_arena_bytes_ = 0;
     bool encoder_f32_accumulation_ = false;
     int64_t encoder_chunk_samples_ = 0;
+    std::shared_ptr<const FishCodecEncoderWeights> encoder_weights_;
     std::unique_ptr<EncodeGraph> encode_graph_;
     std::unique_ptr<EncodeConvGraph> encode_conv_graph_;
     std::unique_ptr<EncodeTailGraph> encode_tail_graph_;
@@ -2123,10 +2192,12 @@ std::shared_ptr<const FishDacCodecComponent> FishDacCodecComponent::load_from_te
     validate_config(config);
     auto impl = std::make_shared<Impl>();
     impl->config = std::move(config);
-    impl->weights = load_weights(
+    impl->binding = std::move(binding);
+    impl->options = options;
+    impl->weights = load_decoder_weights(
         *source,
         impl->config,
-        binding,
+        impl->binding,
         backend,
         backend_type,
         options.weight_context_bytes,
@@ -2135,6 +2206,19 @@ std::shared_ptr<const FishDacCodecComponent> FishDacCodecComponent::load_from_te
         options.encoder_bf16_compute,
         options.decoder_prepack_weights,
         options.fused_snake);
+    if (options.lazy_encoder) {
+        impl->source = std::move(source);
+    } else {
+        impl->eager_encoder = load_encoder_weights(
+            *source,
+            impl->binding,
+            backend,
+            backend_type,
+            options.weight_context_bytes,
+            options.matmul_weight_storage_type,
+            options.conv_weight_storage_type,
+            options.encoder_bf16_compute);
+    }
     return std::shared_ptr<const FishDacCodecComponent>(new FishDacCodecComponent(std::move(impl)));
 }
 

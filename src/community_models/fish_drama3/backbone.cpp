@@ -1,10 +1,12 @@
 #include "engine/community_models/fish_drama3/backbone.h"
+#include "mapped_table.h"
 #include "prefill_snapshot.h"
 
 #include "engine/framework/core/backend.h"
 #include "engine/framework/moe_engine/moe_prepared_graph.h"
 #include "engine/framework/core/backend_weight_store.h"
 #include "engine/framework/debug/profiler.h"
+#include "engine/framework/debug/trace.h"
 #include "engine/framework/modules/activation_modules.h"
 #include "engine/framework/modules/feed_forward_modules.h"
 #include "engine/framework/modules/gated_delta_net_module.h"
@@ -100,6 +102,7 @@ struct Drama3BackboneWeights {
     std::shared_ptr<core::BackendWeightStore> store;
     std::unique_ptr<moe::MoeEngine> experts;
     core::TensorValue token_embedding;
+    std::optional<MappedTable> mapped_embedding;
     std::vector<Drama3BackboneLayerWeights> layers;
     modules::NormWeights final_norm;
     modules::LinearWeights lm_head;
@@ -194,11 +197,20 @@ std::shared_ptr<Drama3BackboneWeights> load_qwen35_weights(
     weights->experts = std::make_unique<moe::MoeEngine>(execution, *weights->store, source,
         c.moe, "drama3_backbone.host_experts", weight_context_bytes);
     const std::string & root = c.weight_prefix;
-    weights->token_embedding = weights->store->load_tensor(
-        source,
-        root + ".embed_tokens.weight",
-        storage_type,
-        {c.vocab_size, c.hidden_size});
+    if (!c.tie_word_embeddings) {
+        weights->mapped_embedding = MappedTable::try_open(
+            source, root + ".embed_tokens.weight", c.vocab_size, c.hidden_size);
+    }
+    if (weights->mapped_embedding) {
+        debug::timing_log_scalar("drama3_backbone.mapped_embed_tokens_mb",
+            static_cast<double>(weights->mapped_embedding->bytes()) / (1024.0 * 1024.0));
+    } else {
+        weights->token_embedding = weights->store->load_tensor(
+            source,
+            root + ".embed_tokens.weight",
+            storage_type,
+            {c.vocab_size, c.hidden_size});
+    }
     weights->layers.reserve(static_cast<size_t>(c.layers));
     for (int64_t layer = 0; layer < c.layers; ++layer) {
         const std::string prefix = root + ".layers." + std::to_string(layer);
@@ -691,6 +703,14 @@ public:
     std::vector<float> run(const std::vector<int32_t> & token_ids) {
         if (token_ids.empty()) {
             throw std::runtime_error("Drama 3 backbone token embedding requires tokens");
+        }
+        if (weights_->mapped_embedding) {
+            std::vector<float> out(token_ids.size() * static_cast<size_t>(config_.hidden_size));
+            for (size_t i = 0; i < token_ids.size(); ++i) {
+                weights_->mapped_embedding->read_row(
+                    token_ids[i], out.data() + i * static_cast<size_t>(config_.hidden_size));
+            }
+            return out;
         }
         const int64_t steps = static_cast<int64_t>(token_ids.size());
         ensure(steps);

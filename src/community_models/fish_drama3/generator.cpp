@@ -200,6 +200,7 @@ Drama3Generator::Drama3Generator(std::shared_ptr<const Drama3Assets> assets,
     codec_options.weight_context_bytes = 16 * 1024 * 1024;
     codec_options.decoder_prepack_weights = streaming && codec_batch_frames_ > 1;
     codec_options.encoder_bf16_compute = true;
+    codec_options.lazy_encoder = true;
     if (const auto value = runtime::find_option(options.options, {"fish_drama3.codec_encoder_bf16_compute"})) {
         codec_options.encoder_bf16_compute = runtime::parse_bool_option(*value, "fish_drama3.codec_encoder_bf16_compute");
     }

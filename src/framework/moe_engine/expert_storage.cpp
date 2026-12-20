@@ -60,17 +60,33 @@ void read_ahead(int fd, size_t offset, size_t bytes) {
 void read_routed_experts(ggml_tensor * dst, const ggml_tensor * ids, int ith, int, void * userdata) {
     if (ith != 0) return;
     const auto & layer = *static_cast<const RoutedRead *>(userdata);
-    std::vector<uint8_t> routed(static_cast<size_t>(layer.experts));
+    const size_t n_experts = static_cast<size_t>(layer.experts);
+    uint8_t stack_routed[512];
+    std::vector<uint8_t> heap_routed;
+    uint8_t * routed = n_experts <= sizeof(stack_routed) ? stack_routed
+        : (heap_routed.resize(n_experts), heap_routed.data());
+    std::memset(routed, 0, n_experts);
+
+    int32_t stack_unique[512];
+    std::vector<int32_t> heap_unique;
+    int32_t * unique = n_experts <= sizeof(stack_routed) ? stack_unique
+        : (heap_unique.resize(n_experts), heap_unique.data());
+    size_t n_unique = 0;
+
     auto * out = static_cast<int32_t *>(dst->data);
     for (int64_t token = 0; token < ids->ne[1]; ++token)
         for (int64_t k = 0; k < ids->ne[0]; ++k) {
             const auto id = *reinterpret_cast<const int32_t *>(static_cast<const char *>(ids->data) + k * ids->nb[0] + token * ids->nb[1]);
             *out++ = id;
-            if (id >= 0 && id < layer.experts) routed[static_cast<size_t>(id)] = 1;
+            if (id >= 0 && id < layer.experts && !routed[static_cast<size_t>(id)]) {
+                routed[static_cast<size_t>(id)] = 1;
+                unique[n_unique++] = id;
+            }
         }
+    std::sort(unique, unique + n_unique);
     for (const auto & [offset, bytes] : layer.banks)
-        for (int64_t expert = 0; expert < layer.experts; ++expert)
-            if (routed[static_cast<size_t>(expert)]) read_ahead(layer.fd, offset + static_cast<size_t>(expert) * bytes, bytes);
+        for (size_t i = 0; i < n_unique; ++i)
+            read_ahead(layer.fd, offset + static_cast<size_t>(unique[i]) * bytes, bytes);
 }
 } // namespace
 using core::TensorValue;

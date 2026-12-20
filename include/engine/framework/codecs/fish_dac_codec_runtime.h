@@ -52,6 +52,9 @@ struct FishDacCodecRuntimeOptions {
     // backend fuses into one kernel. Off, they divide by alpha as before. Multiplying by 1/alpha differs from that
     // division by rounding, so a model turns this on only for backends where the fusion has been validated.
     bool fused_snake = false;
+    // Defer uploading the reference-encoder weights until encode_codes/encode_latents is called, and release them
+    // in release_encode_graph(). Saves ~430 MiB of device memory when references are cached or after encoding completes.
+    bool lazy_encoder = false;
 };
 
 class FishDacCodecComponent {
