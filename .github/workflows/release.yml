@@ -961,7 +961,8 @@ jobs:
   hip:
     name: HIP test binaries (best-effort)
     needs: [check-release, get-version]
-    if: ${{ needs.check-release.outputs.should_release == 'true' }}
+    # The HIP runners are the upstream repository's own self-hosted machines: a fork's jobs would queue forever.
+    if: ${{ needs.check-release.outputs.should_release == 'true' && !github.event.repository.fork }}
     permissions:
       contents: read
       actions: read
