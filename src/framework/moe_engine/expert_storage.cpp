@@ -25,6 +25,12 @@
 #if defined(__APPLE__) || defined(__linux__)
 #include <fcntl.h>
 #include <unistd.h>
+#elif defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <memoryapi.h>
 #endif
 
 namespace engine::moe::detail {
@@ -35,10 +41,12 @@ struct HeaderDeleter { void operator()(gguf_context * ctx) const { gguf_free(ctx
 // One CPU layer's mapped banks, in the order the expert matmuls read them.
 struct RoutedRead {
     int fd = -1;
+    const std::byte * base = nullptr;
     int64_t experts = 0;
     std::vector<std::pair<size_t, size_t>> banks;  // file offset of expert 0, bytes per expert
 };
 
+#if defined(__APPLE__) || defined(__linux__)
 // Asks the kernel to read a file range into the page cache without waiting for it.
 void read_ahead(int fd, size_t offset, size_t bytes) {
 #if defined(__APPLE__)
@@ -50,15 +58,21 @@ void read_ahead(int fd, size_t offset, size_t bytes) {
     }
 #elif defined(__linux__)
     (void) posix_fadvise(fd, static_cast<off_t>(offset), static_cast<off_t>(bytes), POSIX_FADV_WILLNEED);
-#else
-    (void) fd; (void) offset; (void) bytes;
 #endif
 }
+#endif
 
 // Passes the routing ids through unchanged after starting the reads of every routed expert, so the matmuls that follow
 // find the pages arriving in parallel instead of faulting them in one at a time.
-void read_routed_experts(ggml_tensor * dst, const ggml_tensor * ids, int ith, int, void * userdata) {
+void read_routed_experts(ggml_tensor * dst, const ggml_tensor * ids, int ith, int nth, void * userdata) {
+#if defined(_WIN32)
+    // Measured on Windows NVMe: 6 parallel PrefetchVirtualMemory calls maximize both decode (8 experts) and prefill throughput.
+    const int workers = std::min(nth, 6);
+    if (ith >= workers) return;
+#else
     if (ith != 0) return;
+    (void) nth;
+#endif
     const auto & layer = *static_cast<const RoutedRead *>(userdata);
     const size_t n_experts = static_cast<size_t>(layer.experts);
     uint8_t stack_routed[512];
@@ -73,20 +87,55 @@ void read_routed_experts(ggml_tensor * dst, const ggml_tensor * ids, int ith, in
         : (heap_unique.resize(n_experts), heap_unique.data());
     size_t n_unique = 0;
 
-    auto * out = static_cast<int32_t *>(dst->data);
+    auto * out = ith == 0 ? static_cast<int32_t *>(dst->data) : nullptr;
     for (int64_t token = 0; token < ids->ne[1]; ++token)
         for (int64_t k = 0; k < ids->ne[0]; ++k) {
             const auto id = *reinterpret_cast<const int32_t *>(static_cast<const char *>(ids->data) + k * ids->nb[0] + token * ids->nb[1]);
-            *out++ = id;
+            if (out) *out++ = id;
             if (id >= 0 && id < layer.experts && !routed[static_cast<size_t>(id)]) {
                 routed[static_cast<size_t>(id)] = 1;
                 unique[n_unique++] = id;
             }
         }
+    if (n_unique == 0 || layer.banks.empty()) return;
     std::sort(unique, unique + n_unique);
+
+    // Coalesce contiguous expert IDs into multi-expert ranges (major win during prefill).
+    struct Run { int32_t first; size_t count; };
+    Run stack_runs[512];
+    std::vector<Run> heap_runs;
+    Run * runs = n_unique <= 512 ? stack_runs : (heap_runs.resize(n_unique), heap_runs.data());
+    size_t n_runs = 0;
+    for (size_t i = 0; i < n_unique;) {
+        size_t j = i;
+        while (j + 1 < n_unique && unique[j + 1] == unique[j] + 1) ++j;
+        runs[n_runs++] = {unique[i], j - i + 1};
+        i = j + 1;
+    }
+
+#if defined(_WIN32)
+    if (layer.base == nullptr) return;
+    const size_t total = layer.banks.size() * n_runs;
+    const size_t begin = (total * static_cast<size_t>(ith)) / static_cast<size_t>(workers);
+    const size_t end = (total * static_cast<size_t>(ith + 1)) / static_cast<size_t>(workers);
+    if (begin >= end) return;
+    const size_t count = end - begin;
+    WIN32_MEMORY_RANGE_ENTRY stack_entries[256];
+    std::vector<WIN32_MEMORY_RANGE_ENTRY> heap_entries;
+    auto * entries = count <= 256 ? stack_entries : (heap_entries.resize(count), heap_entries.data());
+    for (size_t idx = begin; idx < end; ++idx) {
+        const auto & [offset, bytes] = layer.banks[idx / n_runs];
+        const auto & run = runs[idx % n_runs];
+        entries[idx - begin].VirtualAddress =
+            const_cast<std::byte *>(layer.base + offset + static_cast<size_t>(run.first) * bytes);
+        entries[idx - begin].NumberOfBytes = run.count * bytes;
+    }
+    (void) PrefetchVirtualMemory(GetCurrentProcess(), count, entries, 0);
+#elif defined(__APPLE__) || defined(__linux__)
     for (const auto & [offset, bytes] : layer.banks)
-        for (size_t i = 0; i < n_unique; ++i)
-            read_ahead(layer.fd, offset + static_cast<size_t>(unique[i]) * bytes, bytes);
+        for (size_t i = 0; i < n_runs; ++i)
+            read_ahead(layer.fd, offset + static_cast<size_t>(runs[i].first) * bytes, runs[i].count * bytes);
+#endif
 }
 } // namespace
 using core::TensorValue;
@@ -369,11 +418,16 @@ size_t MappedBanks::viewed_bytes() const noexcept { return impl_->bytes; }
 
 ggml_tensor * MappedBanks::read_routed(ggml_context * context, ggml_tensor * ids, const ExpertWeights & weights) {
     auto & s = *impl_;
+#if defined(_WIN32)
+    if (!s.index.blob().data() || ids->type != GGML_TYPE_I32 || !weights.down) return ids;
+#else
     if (s.fd < 0 || ids->type != GGML_TYPE_I32 || !weights.down) return ids;
+#endif
     auto & read = s.reads[weights.down];
     if (!read) {
         read = std::make_unique<RoutedRead>();
         read->fd = s.fd;
+        read->base = s.index.blob().data();
         const auto * begin = s.index.blob().data();
         const auto * end = begin + s.index.blob().size();
         for (const auto * bank : {weights.gate, weights.up, weights.down}) {
@@ -384,7 +438,11 @@ ggml_tensor * MappedBanks::read_routed(ggml_context * context, ggml_tensor * ids
         }
     }
     if (read->banks.empty()) return ids;
+#if defined(_WIN32)
+    return ggml_map_custom1(context, ids, read_routed_experts, 6, read.get());
+#else
     return ggml_map_custom1(context, ids, read_routed_experts, 1, read.get());
+#endif
 }
 
 ExpertStorage::ExpertStorage(const std::filesystem::path & path, bool pin_experts, size_t read_threads,
