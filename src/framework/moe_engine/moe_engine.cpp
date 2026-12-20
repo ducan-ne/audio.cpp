@@ -339,7 +339,10 @@ ggml_tensor * MoeEngine::build(MoePreparedGraph & graph, LayerId id, ggml_tensor
         graph.bind_cache_route(*this, binding, routing.ids, expert_ids, layer.backend);
         if (layer.backend != impl_->execution.backend()) graph.place_nodes({expert_ids}, layer.backend);
     }
-    auto * output = detail::build_experts(ctx, rows, expert_ids, layer.weights, math, &first);
+    // Banks read from the file's mapping: start this step's expert reads before the matmuls fault them in.
+    auto * matmul_ids = impl_->mapped && !impl_->storage && core::is_host_backend(layer.backend)
+        ? impl_->mapped->read_routed(ctx.ggml, expert_ids, layer.weights) : expert_ids;
+    auto * output = detail::build_experts(ctx, rows, matmul_ids, layer.weights, math, &first);
     if (impl_->storage && !native_routing) {
         auto * boundary = first->src[1];
         auto call = add_call(id, {input->ne[1], boundary->ne[0], output->ne[0], input->ne[1], GGML_TYPE_I64, 1, lowering, true}, graph.embedded_workspace());

@@ -109,6 +109,9 @@ public:
     // shape is the binding's [experts, output, input]; the tensor lives as long as this object.
     ggml_tensor * view(const std::string & name, const std::vector<int64_t> & shape);
     size_t viewed_bytes() const noexcept;
+    // A CPU node that passes ids through after asking the kernel to read the routed experts of weights' mapped banks,
+    // so a step's experts arrive in parallel rather than page by page; ids itself when no bank is mapped.
+    ggml_tensor * read_routed(ggml_context * context, ggml_tensor * ids, const ExpertWeights & weights);
 
 private:
     class Impl;

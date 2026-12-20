@@ -1,3 +1,6 @@
+#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+#define _DARWIN_C_SOURCE  // F_RDADVISE, hidden by the build's _POSIX_C_SOURCE
+#endif
 #include "moe_engine_internal.h"
 
 #include "engine/framework/debug/trace.h"
@@ -19,11 +22,56 @@
 #if defined(__APPLE__) && !defined(_OPENMP)
 #include <dispatch/dispatch.h>
 #endif
+#if defined(__APPLE__) || defined(__linux__)
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 
 namespace engine::moe::detail {
 namespace {
 struct ContextDeleter { void operator()(ggml_context * ctx) const { ggml_free(ctx); } };
 struct HeaderDeleter { void operator()(gguf_context * ctx) const { gguf_free(ctx); } };
+
+// One CPU layer's mapped banks, in the order the expert matmuls read them.
+struct RoutedRead {
+    int fd = -1;
+    int64_t experts = 0;
+    std::vector<std::pair<size_t, size_t>> banks;  // file offset of expert 0, bytes per expert
+};
+
+// Asks the kernel to read a file range into the page cache without waiting for it.
+void read_ahead(int fd, size_t offset, size_t bytes) {
+#if defined(__APPLE__)
+    for (size_t done = 0; done < bytes;) {  // ra_count is an int
+        const auto count = std::min(bytes - done, size_t{1} << 30);
+        radvisory advice{static_cast<off_t>(offset + done), static_cast<int>(count)};
+        (void) fcntl(fd, F_RDADVISE, &advice);
+        done += count;
+    }
+#elif defined(__linux__)
+    (void) posix_fadvise(fd, static_cast<off_t>(offset), static_cast<off_t>(bytes), POSIX_FADV_WILLNEED);
+#else
+    (void) fd; (void) offset; (void) bytes;
+#endif
+}
+
+// Passes the routing ids through unchanged after starting the reads of every routed expert, so the matmuls that follow
+// find the pages arriving in parallel instead of faulting them in one at a time.
+void read_routed_experts(ggml_tensor * dst, const ggml_tensor * ids, int ith, int, void * userdata) {
+    if (ith != 0) return;
+    const auto & layer = *static_cast<const RoutedRead *>(userdata);
+    std::vector<uint8_t> routed(static_cast<size_t>(layer.experts));
+    auto * out = static_cast<int32_t *>(dst->data);
+    for (int64_t token = 0; token < ids->ne[1]; ++token)
+        for (int64_t k = 0; k < ids->ne[0]; ++k) {
+            const auto id = *reinterpret_cast<const int32_t *>(static_cast<const char *>(ids->data) + k * ids->nb[0] + token * ids->nb[1]);
+            *out++ = id;
+            if (id >= 0 && id < layer.experts) routed[static_cast<size_t>(id)] = 1;
+        }
+    for (const auto & [offset, bytes] : layer.banks)
+        for (int64_t expert = 0; expert < layer.experts; ++expert)
+            if (routed[static_cast<size_t>(expert)]) read_ahead(layer.fd, offset + static_cast<size_t>(expert) * bytes, bytes);
+}
 } // namespace
 using core::TensorValue;
 using core::TensorShape;
@@ -270,12 +318,22 @@ public:
     explicit Impl(const std::filesystem::path & path) : index(path) {
         context.reset(ggml_init({index.banks().size() * ggml_tensor_overhead() + 1024, nullptr, true}));
         if (!context) throw std::runtime_error("cannot allocate expert view metadata");
+#if defined(__APPLE__) || defined(__linux__)
+        fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+#endif
     }
-    ~Impl() { views.clear(); }
+    ~Impl() {
+        views.clear();
+#if defined(__APPLE__) || defined(__linux__)
+        if (fd >= 0) ::close(fd);
+#endif
+    }
     GgufBankIndex index;
     std::unique_ptr<ggml_context, ContextDeleter> context;
     std::vector<ViewBuffer> views;
+    std::map<const ggml_tensor *, std::unique_ptr<RoutedRead>> reads;  // by the layer's down bank
     size_t bytes = 0;
+    int fd = -1;
 };
 
 MappedBanks::MappedBanks(const std::filesystem::path & gguf_path) : impl_(std::make_unique<Impl>(gguf_path)) {}
@@ -292,6 +350,26 @@ ggml_tensor * MappedBanks::view(const std::string & name, const std::vector<int6
 }
 
 size_t MappedBanks::viewed_bytes() const noexcept { return impl_->bytes; }
+
+ggml_tensor * MappedBanks::read_routed(ggml_context * context, ggml_tensor * ids, const ExpertWeights & weights) {
+    auto & s = *impl_;
+    if (s.fd < 0 || ids->type != GGML_TYPE_I32 || !weights.down) return ids;
+    auto & read = s.reads[weights.down];
+    if (!read) {
+        read = std::make_unique<RoutedRead>();
+        read->fd = s.fd;
+        const auto * begin = s.index.blob().data();
+        const auto * end = begin + s.index.blob().size();
+        for (const auto * bank : {weights.gate, weights.up, weights.down}) {
+            const auto * data = bank ? static_cast<const std::byte *>(bank->data) : nullptr;
+            if (!data || data < begin || data >= end) continue;
+            read->experts = bank->ne[2];
+            read->banks.emplace_back(static_cast<size_t>(data - begin), bank->nb[2]);
+        }
+    }
+    if (read->banks.empty()) return ids;
+    return ggml_map_custom1(context, ids, read_routed_experts, 1, read.get());
+}
 
 ExpertStorage::ExpertStorage(const std::filesystem::path & path, bool pin_experts, size_t read_threads,
     ggml_backend_t host_buffer_backend,
