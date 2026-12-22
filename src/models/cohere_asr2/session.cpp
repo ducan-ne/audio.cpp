@@ -176,8 +176,9 @@ private:
             load.model_path = path ? std::filesystem::path(*path) : assets::resolve_bundled_asset(
                 std::filesystem::path("assets") / "framework" / "models" / "silero_vad");
             vad_model_ = runtime::load_vad_model(load);
+            // One tiny graph per 32 ms frame: hundreds of GPU round trips a clip cost more than the transcription.
             auto session = vad_model_->create_task_session(
-                {runtime::VoiceTaskKind::Vad, runtime::RunMode::Offline}, {options().backend, {}});
+                {runtime::VoiceTaskKind::Vad, runtime::RunMode::Offline}, {{core::BackendType::Cpu, 0, 1}, {}});
             auto * offline = dynamic_cast<runtime::IOfflineVoiceTaskSession *>(session.get());
             if (!offline) throw std::runtime_error("Cohere VAD chunking requires an offline VAD session");
             session.release();

@@ -33,7 +33,7 @@ on:
 env:
   GH_TOKEN: ${{ github.token }}
   BUILD_TARGETS: audiocpp_cli
-  CUSTOM_MODELS: fish_drama3,demucs,sidon,seed_vc,voxcpm2
+  CUSTOM_MODELS: fish_drama3,demucs,sidon,seed_vc,voxcpm2,cohere_asr2
   CMAKE_ARGS: "-DAUDIOCPP_DEPLOYMENT_BUILD=ON -DAUDIOCPP_BUILD_NATIVE_MODEL_MANAGER=ON -DENGINE_ENABLE_LLAMAFILE=ON -DENGINE_ENABLE_CUDA_GRAPHS=ON"
 
 concurrency:
@@ -121,6 +121,8 @@ jobs:
           cp LICENSE build/bin/ 2>/dev/null || true
           cp -r tools build/bin/tools 2>/dev/null || true
           cp -r model_specs build/bin/model_specs 2>/dev/null || true
+          mkdir -p build/bin/assets/framework/models
+          cp -r assets/framework/models/silero_vad build/bin/assets/framework/models/
       - uses: actions/upload-artifact@v4
         with:
           name: audio-${{ needs.get-version.outputs.tag }}-bin-macos-arm64-metal
@@ -193,6 +195,8 @@ jobs:
           cp ..\..\LICENSE . 2>$null
           Copy-Item -Recurse ..\..\tools .\tools -ErrorAction SilentlyContinue
           Copy-Item -Recurse ..\..\model_specs .\model_specs -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force -Path assets\framework\models | Out-Null
+          Copy-Item -Recurse ..\..\assets\framework\models\silero_vad assets\framework\models\silero_vad
       - uses: actions/upload-artifact@v4
         with:
           name: audio-${{ needs.get-version.outputs.tag }}-bin-windows-x64-cuda13.3
