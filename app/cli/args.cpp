@@ -46,7 +46,7 @@ const std::set<std::string> & value_options() {
         "--max-tokens", "--mode", "--model", "--model-spec-override", "--moe-policy", "--moe-cpu-share",
         "--moe-disk-experts", "--moe-pin-experts", "--moe-expert-cache-size",
         "--moe-disk-expert-read-threads", "--moe-cpu-expert-layers",
-        "--num-beams", "--num-inference-steps", "--out", "--out-dir", "--out-format",
+        "--native-batch", "--native-batch-seconds", "--num-beams", "--num-inference-steps", "--out", "--out-dir", "--out-format",
         "--pitch-shift", "--pipeline", "--predict-target-prosody", "--prosody-ref",
         "--prosody-shift-steps", "--repaint-end", "--repaint-mode", "--repaint-start",
         "--repaint-strength", "--repetition-penalty", "--registry-config", "--reference-duration-seconds",

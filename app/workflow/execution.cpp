@@ -1,7 +1,9 @@
 #include "execution.h"
 #include "engine/framework/runtime/options.h"
 
+#include <algorithm>
 #include <chrono>
+#include <numeric>
 #include <stdexcept>
 
 namespace minitts::app {
@@ -85,6 +87,73 @@ AppBatchResult run_offline_batch(
         if (on_result) {
             on_result(out.results.size() - 1, out.results.back());
         }
+    }
+    out.session_wall_ms = to_ms(Clock::now() - session_start);
+    if (audio_merge_mode == AudioMergeMode::Concat) {
+        out.merged_audio = concat_audio_outputs(out.results, out.chapters);
+    }
+    return out;
+}
+
+AppBatchResult run_native_batch(
+    engine::runtime::IVoiceTaskSession & session,
+    AppBatchRequest & batch,
+    const NativeBatchLimits & limits,
+    AudioMergeMode audio_merge_mode,
+    const std::function<void(size_t, const AppRequestResult &)> & on_result) {
+    if (batch.requests.empty()) {
+        throw std::runtime_error("offline batch requires at least one request");
+    }
+    auto * batched = dynamic_cast<engine::runtime::IBatchedOfflineVoiceTaskSession *>(&session);
+    if (batched == nullptr) {
+        throw std::runtime_error("--native-batch is not supported by " + session.family());
+    }
+    using Clock = std::chrono::steady_clock;
+    const auto to_ms = [](Clock::duration d) {
+        return std::chrono::duration<double, std::milli>(d).count();
+    };
+    const auto session_start = Clock::now();
+    const auto seconds = [&](size_t index) {
+        const auto & audio = batch.requests[index].request.audio_input;
+        return audio.has_value() && audio->sample_rate > 0 && audio->channels > 0
+            ? static_cast<double>(audio->samples.size()) / audio->channels / audio->sample_rate
+            : 0.0;
+    };
+    std::vector<size_t> order(batch.requests.size());
+    std::iota(order.begin(), order.end(), size_t{0});
+    std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) { return seconds(a) < seconds(b); });
+
+    AppBatchResult out;
+    out.results.resize(batch.requests.size());
+    for (size_t begin = 0, end = 0; begin < order.size(); begin = end) {
+        // Sorted, so the recording added last is the longest.
+        end = begin + 1;
+        while (end < order.size() && end - begin < limits.requests &&
+               (limits.audio_seconds <= 0.0 || (end - begin + 1) * seconds(order[end]) <= limits.audio_seconds)) {
+            ++end;
+        }
+        std::vector<engine::runtime::TaskRequest> requests;
+        requests.reserve(end - begin);
+        for (size_t i = begin; i < end; ++i) {
+            auto & request = batch.requests[order[i]].request;
+            engine::runtime::resolve_random_seed(request.options);
+            requests.push_back(request);
+        }
+        const auto prepare_start = Clock::now();
+        session.prepare(engine::runtime::build_preparation_request(requests.front()));
+        out.prepare_ms += to_ms(Clock::now() - prepare_start);
+        const auto run_start = Clock::now();
+        batched->run_batch(requests, [&](size_t row, engine::runtime::TaskResult result) {
+            const size_t index = order[begin + row];
+            out.results[index] = AppRequestResult{
+                batch.requests[index].id,
+                std::move(result),
+                to_ms(Clock::now() - run_start),
+            };
+            if (on_result) {
+                on_result(index, out.results[index]);
+            }
+        });
     }
     out.session_wall_ms = to_ms(Clock::now() - session_start);
     if (audio_merge_mode == AudioMergeMode::Concat) {

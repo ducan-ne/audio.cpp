@@ -54,4 +54,21 @@ AppBatchResult run_offline_batch(
     AudioMergeMode audio_merge_mode,
     const std::function<void(size_t, const AppRequestResult &)> & on_result = {});
 
+struct NativeBatchLimits {
+    size_t requests = 1;
+    // Recordings times the longest one, in seconds: what a batch's memory grows with. 0: no limit.
+    double audio_seconds = 0.0;
+};
+
+// Runs the requests in the model's native batches, those of similar audio length
+// together (a batch is padded to its longest recording).
+// on_result is called as recordings finish, not in request order; the returned
+// results are in request order. An item's wall_ms runs from the start of its batch.
+AppBatchResult run_native_batch(
+    engine::runtime::IVoiceTaskSession & session,
+    AppBatchRequest & batch,
+    const NativeBatchLimits & limits,
+    AudioMergeMode audio_merge_mode,
+    const std::function<void(size_t, const AppRequestResult &)> & on_result = {});
+
 }  // namespace minitts::app

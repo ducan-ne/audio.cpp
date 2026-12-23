@@ -87,6 +87,8 @@ calls do not pass through the CLI/server adapters.
 | Option | Meaning |
 |---|---|
 | `--request-sequence <json>` | Run multiple JSON requests through one offline model session. |
+| `--native-batch <n>` | Run up to `n` batch requests of similar audio length together, for models with native offline batching. Results are printed as they finish; match them by `request_id`. |
+| `--native-batch-seconds <s>` | Limit a native batch to `s` seconds of audio, padding included; batch memory grows with it. |
 | `--batch-text-file <txt>` | One request per non-empty text line. |
 | `--batch-text-dir <dir>` | One request per `.txt`, `.md`, or `.json` file; each file is normalized into a single paragraph. |
 | `--batch-audio-dir <dir>` | One request per `.wav` file. |

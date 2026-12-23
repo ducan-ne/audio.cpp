@@ -99,6 +99,8 @@ void print_task_list_help() {
         << "    --batch-audio-role audio|voice_ref|source_audio|target_voice|prosody_ref|style_ref\n"
         << "    --batch-merge-audio none|concat\n"
         << "    --batch-manifest-out <json>\n"
+        << "    --native-batch <n>  Run up to n requests of similar audio length in one model batch (models with native batching)\n"
+        << "    --native-batch-seconds <s>  Limit a native batch to s seconds of padded audio (0: no limit)\n"
         << "    Shared CLI inputs and options are defaults for --batch-text-file, --batch-text-dir, and --batch-audio-dir\n"
         << "  Pipelines:\n"
         << "    --pipeline <json>  Run a JSON app workflow instead of a raw task\n"
@@ -1026,6 +1028,11 @@ int audiocpp_cli_main(int argc, char ** argv) {
             if (words_out.has_value()) {
                 base_request.options["return_timestamps"] = "true";
             }
+            const int native_batch = parse_int_arg(argc, argv, "--native-batch", 1);
+            const int native_batch_seconds = parse_int_arg(argc, argv, "--native-batch-seconds", 0);
+            if (native_batch < 1 || native_batch_seconds < 0) {
+                throw std::runtime_error("--native-batch must be at least 1 and --native-batch-seconds must not be negative");
+            }
             auto batch_request = build_batch_request_from_cli(argc, argv, base_request, batch_audio_role);
             if (words_out.has_value()) {
                 for (auto & item : batch_request.requests) {
@@ -1036,27 +1043,26 @@ int audiocpp_cli_main(int argc, char ** argv) {
             std::cout << "family=" << session->family() << "\n";
             std::cout << "task=" << engine::runtime::to_string(session->task_kind()) << "\n";
             std::cout << "mode=" << engine::runtime::to_string(session->run_mode()) << "\n";
-            const auto batch_result = minitts::app::run_offline_batch(
-                *session,
-                *offline,
-                batch_request,
-                merge_mode,
-                [&](size_t index, const minitts::app::AppRequestResult & item) {
-                    minitts::app::emit_batch_item_result(index, item, outputs);
-                    if (metrics_requested) {
-                        minitts::app::emit_task_metrics(
-                            item.result,
-                            audio_metrics_info(batch_request.requests[index].request),
-                            item.wall_ms,
-                            "metrics[" + minitts::app::safe_output_name(item.id) + "]");
-                    }
-                    if (text_out.has_value()) {
-                        const auto request_id = minitts::app::safe_output_name(item.id);
-                        const auto path = text_out->parent_path() /
-                                          (text_out->stem().string() + "_" + request_id + text_out->extension().string());
-                        write_text_output(item.result, path, "text_out[" + request_id + "]");
-                    }
-                });
+            const auto on_result = [&](size_t index, const minitts::app::AppRequestResult & item) {
+                minitts::app::emit_batch_item_result(index, item, outputs);
+                if (metrics_requested) {
+                    minitts::app::emit_task_metrics(
+                        item.result,
+                        audio_metrics_info(batch_request.requests[index].request),
+                        item.wall_ms,
+                        "metrics[" + minitts::app::safe_output_name(item.id) + "]");
+                }
+                if (text_out.has_value()) {
+                    const auto request_id = minitts::app::safe_output_name(item.id);
+                    const auto path = text_out->parent_path() /
+                                      (text_out->stem().string() + "_" + request_id + text_out->extension().string());
+                    write_text_output(item.result, path, "text_out[" + request_id + "]");
+                }
+            };
+            const auto batch_result = native_batch > 1
+                ? minitts::app::run_native_batch(*session, batch_request,
+                      {static_cast<size_t>(native_batch), static_cast<double>(native_batch_seconds)}, merge_mode, on_result)
+                : minitts::app::run_offline_batch(*session, *offline, batch_request, merge_mode, on_result);
             minitts::app::emit_batch_summary(batch_result, outputs);
             return 0;
         }
