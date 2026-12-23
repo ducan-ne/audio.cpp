@@ -1,8 +1,6 @@
 #include "engine/models/cohere_asr2/model.h"
 #include "engine/framework/io/json.h"
 #include "engine/framework/runtime/errors.h"
-#include "engine/framework/text/codepoints.h"
-#include "engine/framework/text/preparation.h"
 #include <utf8proc.h>
 
 #include <algorithm>
@@ -21,9 +19,64 @@ constexpr const char * boundary = "\xE2\x96\x81";
 constexpr size_t max_input_bytes = 65536, max_words = 512, max_segmentations = 6, max_states = 8192;
 constexpr float max_score = 10.0f;
 
-namespace prep = engine::text::normalization;
-const prep::PreparationOptions kClean{prep::UnicodeForm::Preserve, prep::Whitespace::Collapse};
-const prep::PreparationOptions kLower{prep::UnicodeForm::Preserve, prep::Whitespace::Preserve, prep::LetterCase::Lower};
+// v0.9.8 has no shared text preparation yet (upstream #1646, #1674): what this file needs of it.
+std::u32string to_utf32(std::string_view value) {
+    std::u32string out;
+    for (size_t i = 0; i < value.size();) {
+        utf8proc_int32_t cp = 0;
+        const auto n = utf8proc_iterate(reinterpret_cast<const utf8proc_uint8_t *>(value.data() + i),
+            static_cast<utf8proc_ssize_t>(value.size() - i), &cp);
+        if (n < 0) throw std::invalid_argument("invalid UTF-8 in hotwords");
+        out.push_back(static_cast<char32_t>(cp));
+        i += static_cast<size_t>(n);
+    }
+    return out;
+}
+
+std::string to_utf8(std::u32string_view value) {
+    std::string out;
+    for (const auto c : value) {
+        utf8proc_uint8_t bytes[4];
+        const auto n = utf8proc_encode_char(static_cast<utf8proc_int32_t>(c), bytes);
+        out.append(reinterpret_cast<const char *>(bytes), static_cast<size_t>(n));
+    }
+    return out;
+}
+
+bool space(char32_t c) {
+    const auto category = utf8proc_category(static_cast<utf8proc_int32_t>(c));
+    return (c >= 0x09 && c <= 0x0D) || (c >= 0x1C && c <= 0x1F) || c == 0x85 || category == UTF8PROC_CATEGORY_ZS ||
+        category == UTF8PROC_CATEGORY_ZL || category == UTF8PROC_CATEGORY_ZP;
+}
+
+std::string trim(std::string_view value) {
+    const auto text = to_utf32(value);
+    size_t begin = 0, end = text.size();
+    while (begin < end && space(text[begin])) ++begin;
+    while (end > begin && space(text[end - 1])) --end;
+    return to_utf8(text.substr(begin, end - begin));
+}
+
+std::string collapse(std::string_view value) {
+    std::u32string out;
+    for (const auto c : to_utf32(trim(value))) {
+        if (!space(c)) out.push_back(c);
+        else if (out.back() != U' ') out.push_back(U' ');
+    }
+    return to_utf8(out);
+}
+
+std::string lower(std::string_view value) {
+    auto text = to_utf32(value);
+    for (auto & c : text) c = static_cast<char32_t>(utf8proc_tolower(static_cast<utf8proc_int32_t>(c)));
+    return to_utf8(text);
+}
+
+bool letter_or_number(int32_t cp) {
+    const auto category = utf8proc_category(cp);
+    return (category >= UTF8PROC_CATEGORY_LU && category <= UTF8PROC_CATEGORY_LO) ||
+        (category >= UTF8PROC_CATEGORY_ND && category <= UTF8PROC_CATEGORY_NO);
+}
 
 bool special(const std::string & piece) {
     return piece == "<unk>" || piece == "<pad>" ||
@@ -43,8 +96,7 @@ int piece_word_chars(const std::string & piece) {
         int32_t cp = 0;
         const auto n = utf8proc_iterate(reinterpret_cast<const uint8_t *>(piece.data() + i), piece.size() - i, &cp);
         if (n < 0) return 2; // Undecodable pieces are not treated as weak starts.
-        if (cp != 0x2581 && (text::is_unicode_letter(static_cast<uint32_t>(cp)) ||
-                             text::is_unicode_number(static_cast<uint32_t>(cp))))
+        if (cp != 0x2581 && letter_or_number(cp))
             ++count;
         i += static_cast<size_t>(n);
     }
@@ -55,14 +107,13 @@ int piece_word_chars(const std::string & piece) {
 std::vector<std::string> parse_cohere_hotwords(const std::string & value) try {
     if (value.size() > max_input_bytes) throw std::runtime_error("Cohere hotwords exceed 64 KiB");
     const bool separated = value.find_first_of(",\n;") != value.npos;
-    const auto prepared = prep::prepare_text(value, {prep::UnicodeForm::Preserve,
-        separated ? prep::Whitespace::Trim : prep::Whitespace::Collapse});
+    const auto prepared = separated ? trim(value) : collapse(value);
     std::vector<std::string> out;
     if (!prepared.empty() && prepared.front() == '[') {
         const auto json = engine::io::json::parse(value);
         for (const auto & entry : json.as_array()) {
             if (!entry.is_string()) throw std::runtime_error("Cohere hotwords JSON list must contain strings");
-            auto term = prep::prepare_text(entry.as_string(), kClean);
+            auto term = collapse(entry.as_string());
             if (!term.empty()) out.push_back(std::move(term));
         }
     } else {
@@ -72,7 +123,7 @@ std::vector<std::string> parse_cohere_hotwords(const std::string & value) try {
         for (size_t start = 0; start < terms.size();) {
             const auto end = terms.find_first_of(delimiters, start);
             const auto part = terms.substr(start, end - start);
-            auto term = separated ? prep::prepare_text(part, kClean) : std::string(part);
+            auto term = separated ? collapse(part) : std::string(part);
             if (!term.empty()) out.push_back(std::move(term));
             if (end == terms.npos) break;
             start = end + 1;
@@ -81,7 +132,7 @@ std::vector<std::string> parse_cohere_hotwords(const std::string & value) try {
     std::vector<std::string> distinct;
     std::unordered_set<std::string> seen;
     for (auto & term : out) {
-        if (!term.empty() && seen.insert(prep::prepare_text(term, kLower)).second && distinct.size() < max_words) {
+        if (!term.empty() && seen.insert(lower(term)).second && distinct.size() < max_words) {
             if (term.size() > 256) throw std::runtime_error("Cohere hotword term is too long");
             distinct.push_back(std::move(term));
         }
@@ -97,7 +148,7 @@ std::vector<std::string> parse_cohere_hotwords(const std::string & value) try {
 }
 
 std::vector<std::string> parse_cohere_prompt_hotwords(const std::string & value) try {
-    const auto trimmed = prep::prepare_text(value, {prep::UnicodeForm::Preserve, prep::Whitespace::Trim});
+    const auto trimmed = trim(value);
     if (!trimmed.empty() && trimmed.front() == '[') {
         size_t i = 1;
         while (i < trimmed.size() && (trimmed[i] == ' ' || trimmed[i] == '\t')) ++i;
@@ -123,7 +174,7 @@ std::shared_ptr<const HotwordVocabularyIndex> build_cohere_hotword_vocabulary(
         index->max_piece_length = std::max(index->max_piece_length, vocabulary[i].size());
         index->weak_piece[i] = piece_word_chars(vocabulary[i]) < 2 ? 1 : 0;
         // Only characters spellable by this vocabulary can match a hotword.
-        for (auto c : text::utf8_to_utf32(vocabulary[i])) {
+        for (auto c : to_utf32(vocabulary[i])) {
             if (utf8proc_isupper(c)) index->upper.emplace(utf8proc_tolower(c), c);
         }
     }
@@ -160,8 +211,8 @@ void HotwordAutomaton::build(const std::vector<std::string> & terms,
     const size_t max_length = vocabulary.max_piece_length;
     std::set<std::vector<int32_t>> phrases;
     for (const auto & term : terms) {
-        const auto normalized = prep::prepare_text(term, kClean);
-        auto capitalized = text::utf8_to_utf32(normalized);
+        const auto normalized = collapse(term);
+        auto capitalized = to_utf32(normalized);
         bool first = true;
         for (auto & c : capitalized) {
             if (first) {
@@ -170,7 +221,7 @@ void HotwordAutomaton::build(const std::vector<std::string> & terms,
             }
             first = c == ' ';
         }
-        for (const auto & variant : std::set<std::string>{normalized, prep::prepare_text(normalized, kLower), text::utf32_to_utf8(capitalized)}) {
+        for (const auto & variant : std::set<std::string>{normalized, lower(normalized), to_utf8(capitalized)}) {
             if (variant.empty()) continue;
             std::string text = boundary;
             for (char c : variant) text += c == ' ' ? std::string(boundary) : std::string(1, c);
